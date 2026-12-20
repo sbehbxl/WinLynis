@@ -1,0 +1,18 @@
+# Rapports, journaux et sorties locaux
+logs/
+reports/
+*.log
+*.json
+!catalog/controls.json
+*.html
+!templates/**
+
+# Fichiers temporaires / éditeurs / OS
+*.tmp
+*.bak
+Thumbs.db
+Desktop.ini
+.DS_Store
+.idea/
+.vscode/
+remediation-backup/
