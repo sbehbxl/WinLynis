@@ -4,6 +4,7 @@ reports/
 *.log
 *.json
 !catalog/controls.json
+!profiles/*.json
 *.html
 !templates/**
 

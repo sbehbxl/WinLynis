@@ -1,12 +1,13 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 
 # WinLynis - Audit de posture de sécurité Windows (MVP)
 # Compatible Windows PowerShell 5.1 et PowerShell 7+
 # Lecture seule par défaut - aucune modification du système n'est effectuée.
 
 $script:ModuleRoot = $PSScriptRoot
-$script:ModuleVersion = '1.0.0'
+$script:ModuleVersion = '1.1.0'
 $script:RunCache = @{}
+$script:TempDirectory = $null
 $script:LogBuffer = New-Object 'System.Collections.Generic.List[string]'
 $script:OsInfo = $null
 
@@ -72,35 +73,35 @@ function Get-WlynOsInfo {
         $productType = 1
     }
 
-    $profile = 'Unknown'
+    $osProfile = 'Unknown'
     if ($productType -eq 1) {
         if ($build -ge 22000) {
-            $profile = 'Win11'
+            $osProfile = 'Win11'
         }
         elseif ($build -ge 10240) {
-            $profile = 'Win10'
+            $osProfile = 'Win10'
         }
         else {
-            $profile = 'WinLegacy'
+            $osProfile = 'WinLegacy'
         }
     }
     else {
         if ($build -ge 20348) {
-            $profile = 'Server2022'
+            $osProfile = 'Server2022'
         }
         elseif ($build -ge 17763) {
-            $profile = 'Server2019'
+            $osProfile = 'Server2019'
         }
         elseif ($build -ge 14393) {
-            $profile = 'Server2016'
+            $osProfile = 'Server2016'
         }
         else {
-            $profile = 'ServerLegacy'
+            $osProfile = 'ServerLegacy'
         }
     }
 
     $script:OsInfo = [pscustomobject]@{
-        Profile      = $profile
+        Profile      = $osProfile
         Build        = $build
         Version      = [string]$os.Version
         Caption      = [string]$os.Caption
@@ -132,7 +133,7 @@ function ConvertTo-WlynDateTime {
             return [System.Management.ManagementDateTimeConverter]::ToDateTime($text)
         }
         catch {
-            # Fallback ci-dessous
+            Write-Verbose 'Conversion DMTF indisponible, tentative de lecture de date standard.'
         }
     }
 
@@ -276,6 +277,7 @@ function Test-WlynComparison {
 }
 
 function New-WlynOutcome {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Crée uniquement un objet en mémoire, aucune modification système.')]
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -356,6 +358,17 @@ function Get-WinLynisCatalog {
 
 #region Collecteurs de politique locale
 
+function Get-WlynWorkingDirectory {
+    [CmdletBinding()]
+    param()
+
+    $directory = [string]$script:TempDirectory
+    if ([string]::IsNullOrWhiteSpace($directory) -or -not (Test-Path -LiteralPath $directory)) {
+        throw "Répertoire de travail WinLynis indisponible pour l'export temporaire."
+    }
+    return $directory
+}
+
 function Get-WlynSeceditData {
     [CmdletBinding()]
     param()
@@ -364,7 +377,8 @@ function Get-WlynSeceditData {
         return $script:RunCache['secedit']
     }
 
-    $tempFile = Join-Path ([System.IO.Path]::GetTempPath()) ('WinLynis-secedit-' + [guid]::NewGuid().ToString('N') + '.inf')
+    $workingDir = Get-WlynWorkingDirectory
+    $tempFile = Join-Path $workingDir ('WinLynis-secedit-' + [guid]::NewGuid().ToString('N') + '.inf')
     try {
         & secedit.exe /export /cfg ('"' + $tempFile + '"') /areas SECURITYPOLICY /quiet | Out-Null
         if ($LASTEXITCODE -ne 0) {
@@ -374,7 +388,7 @@ function Get-WlynSeceditData {
             throw 'Le fichier exporté par secedit est introuvable.'
         }
 
-        $content = Get-Content -LiteralPath $tempFile -Raw -ErrorAction Stop
+        $content = [System.IO.File]::ReadAllText($tempFile)
         $section = ''
         $data = @{}
         foreach ($line in ($content -split "`r?`n")) {
@@ -412,54 +426,36 @@ function Get-WlynSeceditData {
     }
 }
 
-function ConvertFrom-WlynAuditInclusion {
+function ConvertFrom-WlynAuditSettingValue {
     [CmdletBinding()]
-    param([AllowNull()][string]$Raw)
+    param([Parameter(Mandatory = $true)][int]$Value)
 
-    if ($null -eq $Raw) {
-        return ''
+    switch ($Value) {
+        0 { return 'No Auditing' }
+        1 { return 'Success' }
+        2 { return 'Failure' }
+        3 { return 'Success and Failure' }
+        4 { return 'No Auditing' }
+        default { return "Unknown($Value)" }
     }
-
-    $normalized = $Raw.Trim().ToLowerInvariant()
-    $normalized = $normalized.Replace('é', 'e').Replace('è', 'e').Replace('ê', 'e').Replace('ë', 'e')
-    $normalized = $normalized.Replace('à', 'a').Replace('â', 'a').Replace('ù', 'u').Replace('û', 'u')
-    $normalized = $normalized.Replace('î', 'i').Replace('ï', 'i').Replace('ô', 'o').Replace('ç', 'c')
-    $normalized = $normalized -replace '\s+', ' '
-
-    $hasSuccess = $normalized -match 'succes|success'
-    $hasFailure = $normalized -match 'echec|failure'
-
-    if ($hasSuccess -and $hasFailure) { return 'Success and Failure' }
-    if ($hasSuccess) { return 'Success' }
-    if ($hasFailure) { return 'Failure' }
-    if ($normalized -match 'aucun|no auditing|none|off|disabled|not configured|sans') { return 'No Auditing' }
-
-    return $Raw.Trim()
 }
 
 function Test-WlynAuditRequirement {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)][string]$ActualNormalized,
+        [Parameter(Mandatory = $true)][int]$SettingValue,
         [Parameter(Mandatory = $true)][string]$Required
     )
 
+    $hasSuccess = (($SettingValue -band 1) -ne 0)
+    $hasFailure = (($SettingValue -band 2) -ne 0)
+
     switch ($Required.Trim()) {
-        'Success and Failure' {
-            return ($ActualNormalized -eq 'Success and Failure')
-        }
-        'Success' {
-            return ($ActualNormalized -eq 'Success' -or $ActualNormalized -eq 'Success and Failure')
-        }
-        'Failure' {
-            return ($ActualNormalized -eq 'Failure' -or $ActualNormalized -eq 'Success and Failure')
-        }
-        'No Auditing' {
-            return ($ActualNormalized -eq 'No Auditing')
-        }
-        default {
-            return ($ActualNormalized -ieq $Required.Trim())
-        }
+        'Success and Failure' { return ($hasSuccess -and $hasFailure) }
+        'Success'             { return $hasSuccess }
+        'Failure'             { return $hasFailure }
+        'No Auditing'         { return ((-not $hasSuccess) -and (-not $hasFailure)) }
+        default               { return $false }
     }
 }
 
@@ -471,61 +467,67 @@ function Get-WlynAuditPolicyMap {
         return $script:RunCache['auditpol']
     }
 
-    $lines = @(& auditpol.exe /get /category:* /r 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        throw "auditpol.exe a retourné le code $LASTEXITCODE : $($lines -join ' ')"
-    }
-
-    $cleanLines = @($lines | ForEach-Object { ([string]$_).TrimEnd("`r", "`n") } | Where-Object { $_.Length -gt 0 })
-    if ($cleanLines.Count -eq 0) {
-        throw 'Sortie auditpol vide.'
-    }
-    $cleanLines[0] = $cleanLines[0].TrimStart([char]0xFEFF)
-
+    # auditpol /backup produit un CSV dont la dernière colonne "Setting Value" est numérique
+    # (0/4 = No Auditing, 1 = Success, 2 = Failure, 3 = Success and Failure). L'en-tête et
+    # les colonnes textuelles peuvent être localisés : ils ne sont jamais interprétés.
+    $workingDir = Get-WlynWorkingDirectory
+    $tempFile = Join-Path $workingDir ('WinLynis-auditpol-' + [guid]::NewGuid().ToString('N') + '.csv')
     try {
-        $rows = @($cleanLines | ConvertFrom-Csv -ErrorAction Stop)
-    }
-    catch {
-        throw "Analyse CSV auditpol impossible : $($_.Exception.Message)"
-    }
-    if ($rows.Count -eq 0) {
-        throw 'Aucune ligne CSV retournée par auditpol.'
-    }
+        $backupOutput = @(& auditpol.exe /backup ('/file:"' + $tempFile + '"') 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "auditpol.exe /backup a retourné le code $LASTEXITCODE : $($backupOutput -join ' ')"
+        }
+        if (-not (Test-Path -LiteralPath $tempFile)) {
+            throw 'Le fichier de sauvegarde auditpol est introuvable.'
+        }
 
-    $firstProperties = @($rows[0].PSObject.Properties)
-    $guidIndex = -1
-    for ($i = 0; $i -lt $firstProperties.Count; $i++) {
-        $candidate = [string]$firstProperties[$i].Value
-        if ($candidate -match '^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$') {
-            $guidIndex = $i
-            break
+        $rawLines = @(Get-Content -LiteralPath $tempFile -ErrorAction Stop)
+        $cleanLines = @($rawLines | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        if ($cleanLines.Count -lt 2) {
+            throw 'Fichier auditpol vide ou sans ligne de données.'
         }
-    }
-    if ($guidIndex -lt 0) {
-        throw 'Colonne GUID introuvable dans la sortie auditpol.'
-    }
 
-    $inclusionIndex = $guidIndex + 1
-    $map = @{}
-    foreach ($row in $rows) {
-        $properties = @($row.PSObject.Properties)
-        if ($properties.Count -le $inclusionIndex) {
-            continue
+        $header = @('Machine', 'Target', 'Subcategory', 'Guid', 'Inclusion', 'Exclusion', 'Value')
+        $rows = @($cleanLines | Select-Object -Skip 1 | ConvertFrom-Csv -Header $header -ErrorAction Stop)
+        $map = @{}
+        foreach ($row in $rows) {
+            $guid = (([string]$row.Guid).Trim().Trim('{', '}')).ToLowerInvariant()
+            if ($guid -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+                continue
+            }
+            $valueText = ([string]$row.Value).Trim()
+            if ($valueText -notmatch '^[0-4]$') {
+                continue
+            }
+            # Les lignes par-utilisateur portent un SID comme cible ; on ne garde que la
+            # politique système (cible textuelle, éventuellement localisée).
+            if (([string]$row.Target).Trim() -match '^S-1-') {
+                continue
+            }
+            if ($map.ContainsKey($guid)) {
+                continue
+            }
+            $settingValue = [int]$valueText
+            $map[$guid] = @{
+                Guid       = $guid
+                Value      = $settingValue
+                Raw        = "SettingValue=$settingValue"
+                Normalized = (ConvertFrom-WlynAuditSettingValue -Value $settingValue)
+            }
         }
-        $guid = (([string]$properties[$guidIndex].Value).Trim().Trim('{', '}')).ToLowerInvariant()
-        if ($guid.Length -eq 0) {
-            continue
+
+        if ($map.Count -eq 0) {
+            throw "Aucune politique d’audit exploitable dans le fichier auditpol /backup."
         }
-        $rawInclusion = [string]$properties[$inclusionIndex].Value
-        $map[$guid] = @{
-            Guid       = $guid
-            Raw        = $rawInclusion
-            Normalized = (ConvertFrom-WlynAuditInclusion -Raw $rawInclusion)
+
+        $script:RunCache['auditpol'] = $map
+        return $map
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempFile) {
+            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
         }
     }
-
-    $script:RunCache['auditpol'] = $map
-    return $map
 }
 
 #endregion
@@ -586,6 +588,28 @@ function Get-WlynDeviceGuardCache {
         $script:RunCache['deviceguard'] = @{ Ok = $false; Error = $_.Exception.Message }
     }
     return $script:RunCache['deviceguard']
+}
+
+function Get-WlynEditionIdCache {
+    [CmdletBinding()]
+    param()
+
+    if ($script:RunCache.ContainsKey('editionid')) {
+        return $script:RunCache['editionid']
+    }
+
+    $edition = ''
+    try {
+        $value = Get-WlynRegistryValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name 'EditionID'
+        if ($value.Exists -and $null -ne $value.Value) {
+            $edition = [string]$value.Value
+        }
+    }
+    catch {
+        $edition = ''
+    }
+    $script:RunCache['editionid'] = $edition
+    return $edition
 }
 
 function Get-WlynFirewallProfilesCache {
@@ -780,8 +804,8 @@ function Invoke-WlynAuditPolControl {
             continue
         }
         $entry = $map[$guid]
-        [void]$actualParts.Add(('{0}: {1} (brut: {2})' -f $subcategory.name, $entry.Normalized, $entry.Raw))
-        if (-not (Test-WlynAuditRequirement -ActualNormalized $entry.Normalized -Required ([string]$subcategory.required))) {
+        [void]$actualParts.Add(('{0}: {1} (SettingValue={2})' -f $subcategory.name, $entry.Normalized, $entry.Value))
+        if (-not (Test-WlynAuditRequirement -SettingValue ([int]$entry.Value) -Required ([string]$subcategory.required))) {
             [void]$failures.Add([string]$subcategory.name)
         }
     }
@@ -840,7 +864,7 @@ function Invoke-WlynPowerShellCollector {
                 }
             }
             catch {
-                # Fallback via Get-HotFix ci-dessous
+                Write-Verbose "Win32_QuickFixEngineering indisponible : $($_.Exception.Message)"
             }
 
             if ($null -eq $latestDate) {
@@ -855,13 +879,13 @@ function Invoke-WlynPowerShellCollector {
                     }
                 }
                 catch {
-                    # Aucun correctif lisible
+                    Write-Verbose "Get-HotFix indisponible : $($_.Exception.Message)"
                 }
             }
 
             if ($null -eq $latestDate) {
-                return New-WlynOutcome -Status 'FAIL' -Actual 'Aucun correctif daté détecté' -Expected $expectedText `
-                    -Detail 'Impossible de déterminer une date de correctif récente ; vérifier Windows Update.'
+                return New-WlynOutcome -Status 'WARN' -Actual 'Aucun correctif daté détecté' -Expected $expectedText `
+                    -Detail 'Impossible de déterminer une date de correctif (Win32_QuickFixEngineering et Get-HotFix sans date exploitable) : état indéterminé, pas un FAIL.'
             }
 
             $age = [math]::Floor(((Get-Date) - $latestDate).TotalDays)
@@ -1081,11 +1105,26 @@ function Invoke-WlynPowerShellCollector {
 
         'device_guard' {
             $service = $Control.target.service
-            if ($service -eq 'vbs') {
+            $isVbsTarget = ($service -eq 'vbs')
+            if ($isVbsTarget) {
                 $expectedText = 'VirtualizationBasedSecurityStatus = 2 (running)'
             }
             else {
-                $expectedText = "SecurityServicesRunning contient $([int]$service)"
+                $serviceCode = [int]$service
+                $expectedText = "SecurityServicesRunning contient $serviceCode"
+            }
+
+            # Credential Guard (service 1) n'est licencié que sur Enterprise/Education et éditions serveur.
+            if (-not $isVbsTarget -and $serviceCode -eq 1) {
+                $editionId = Get-WlynEditionIdCache
+                $entitledEditions = @(
+                    'Enterprise', 'EnterpriseN', 'EnterpriseS', 'EnterpriseSN', 'EnterpriseEval', 'EnterpriseNEval',
+                    'EnterpriseSEval', 'EnterpriseG', 'EnterpriseGN', 'Education', 'EducationN', 'IoTEnterprise'
+                )
+                if (-not [string]::IsNullOrWhiteSpace($editionId) -and ($entitledEditions -notcontains $editionId)) {
+                    return New-WlynOutcome -Status 'NA' -Actual "EditionID=$editionId" -Expected $expectedText `
+                        -Detail "Credential Guard n'est pas pris en charge sur cette édition Windows (Enterprise ou Education requis)."
+                }
             }
 
             $cache = Get-WlynDeviceGuardCache
@@ -1095,25 +1134,43 @@ function Invoke-WlynPowerShellCollector {
             }
             $deviceGuard = $cache.Data
 
-            if ($service -eq 'vbs') {
-                $statusProperty = $deviceGuard.PSObject.Properties['VirtualizationBasedSecurityStatus']
-                if ($null -eq $statusProperty) {
+            $availableProperty = $deviceGuard.PSObject.Properties['AvailableSecurityProperties']
+            $available = @()
+            if ($null -ne $availableProperty -and $null -ne $availableProperty.Value) {
+                $available = @($availableProperty.Value | ForEach-Object { [int]$_ })
+            }
+            $hasAvailableInfo = ($available.Count -gt 0)
+            # Bit 0x1 = Base Virtualization Support (disponible dans Win32_DeviceGuard.AvailableSecurityProperties).
+            $virtualizationAvailable = (-not $hasAvailableInfo) -or ($available -contains 1)
+            if ($hasAvailableInfo) { $availableText = '[' + ($available -join ', ') + ']' } else { $availableText = '(non exposé)' }
+
+            $statusProperty = $deviceGuard.PSObject.Properties['VirtualizationBasedSecurityStatus']
+            $vbsStatus = $null
+            if ($null -ne $statusProperty -and $null -ne $statusProperty.Value) {
+                $vbsStatus = [int]$statusProperty.Value
+            }
+            if ($null -ne $vbsStatus) { $vbsText = [string]$vbsStatus } else { $vbsText = '(absent)' }
+
+            if ($isVbsTarget) {
+                if ($null -eq $vbsStatus) {
                     return New-WlynOutcome -Status 'WARN' -Actual '(propriété absente)' -Expected $expectedText `
                         -Detail 'VirtualizationBasedSecurityStatus absent.'
                 }
-                $vbsStatus = [int]$statusProperty.Value
                 $labels = @{ 0 = 'Not enabled'; 1 = 'Enabled, not running'; 2 = 'Running' }
                 $label = 'Unknown'
                 if ($labels.ContainsKey($vbsStatus)) { $label = $labels[$vbsStatus] }
-                $actualText = "VirtualizationBasedSecurityStatus=$vbsStatus ($label)"
-                $passed = ($vbsStatus -eq 2) -eq [bool]$expected.running
+                $actualText = "VirtualizationBasedSecurityStatus=$vbsStatus ($label) ; AvailableSecurityProperties=$availableText"
+                $passed = (($vbsStatus -eq 2) -eq [bool]$expected.running)
                 if ($passed) {
-                    return New-WlynOutcome -Status 'PASS' -Actual $actualText -Expected $expectedText -Detail "VBS en cours d’exécution."
+                    return New-WlynOutcome -Status 'PASS' -Actual $actualText -Expected $expectedText -Detail "VBS en cours d'exécution."
                 }
-                return New-WlynOutcome -Status 'FAIL' -Actual $actualText -Expected $expectedText -Detail "VBS n’est pas en cours d’exécution."
+                if (-not $virtualizationAvailable) {
+                    return New-WlynOutcome -Status 'NA' -Actual $actualText -Expected $expectedText `
+                        -Detail "Virtualisation matérielle non exposée (AvailableSecurityProperties=$availableText) : VBS non applicable sur cette VM."
+                }
+                return New-WlynOutcome -Status 'FAIL' -Actual $actualText -Expected $expectedText -Detail "VBS n'est pas en cours d'exécution."
             }
 
-            $serviceCode = [int]$service
             $running = @()
             $runningProperty = $deviceGuard.PSObject.Properties['SecurityServicesRunning']
             if ($null -ne $runningProperty -and $null -ne $runningProperty.Value) {
@@ -1129,14 +1186,18 @@ function Invoke-WlynPowerShellCollector {
                     default { [void]$names.Add("service=$code") }
                 }
             }
-            $actualText = "SecurityServicesRunning=[$($running -join ', ')] ($($names.ToArray() -join ', '))"
+            $actualText = "SecurityServicesRunning=[$($running -join ', ')] ($($names.ToArray() -join ', ')) ; VBS=$vbsText ; AvailableSecurityProperties=$availableText"
             $isRunning = ($running -contains $serviceCode)
             $passed = ($isRunning -eq [bool]$expected.running)
             if ($passed) {
                 return New-WlynOutcome -Status 'PASS' -Actual $actualText -Expected $expectedText -Detail 'Service VBS demandé actif.'
             }
+            if (-not $virtualizationAvailable) {
+                return New-WlynOutcome -Status 'NA' -Actual $actualText -Expected $expectedText `
+                    -Detail "Virtualisation matérielle non exposée (AvailableSecurityProperties=$availableText) : service VBS non applicable sur cette VM."
+            }
             return New-WlynOutcome -Status 'FAIL' -Actual $actualText -Expected $expectedText `
-                -Detail "Le service VBS demandé n’est pas en cours d’exécution."
+                -Detail "Le service VBS demandé n'est pas en cours d'exécution."
         }
 
         'firewall_enabled' {
@@ -1146,16 +1207,16 @@ function Invoke-WlynPowerShellCollector {
                 return New-WlynOutcome -Status 'WARN' -Actual 'Indisponible' -Expected $expectedText `
                     -Detail "Get-NetFirewallProfile inaccessible : $($cache.Error)"
             }
-            $profiles = @($cache.Data)
-            if ($profiles.Count -eq 0) {
+            $firewallProfiles = @($cache.Data)
+            if ($firewallProfiles.Count -eq 0) {
                 return New-WlynOutcome -Status 'WARN' -Actual 'Aucun profil' -Expected $expectedText -Detail 'Aucun profil de pare-feu retourné.'
             }
             $parts = New-Object 'System.Collections.Generic.List[string]'
             $allEnabled = $true
-            foreach ($profile in $profiles) {
-                $enabled = ([string]$profile.Enabled -eq 'True')
+            foreach ($firewallProfile in $firewallProfiles) {
+                $enabled = ([string]$firewallProfile.Enabled -eq 'True')
                 if (-not $enabled) { $allEnabled = $false }
-                [void]$parts.Add(('{0}={1}' -f $profile.Name, $enabled))
+                [void]$parts.Add(('{0}={1}' -f $firewallProfile.Name, $enabled))
             }
             $actualText = ($parts.ToArray() -join '; ')
             if ($allEnabled) {
@@ -1171,16 +1232,16 @@ function Invoke-WlynPowerShellCollector {
                 return New-WlynOutcome -Status 'WARN' -Actual 'Indisponible' -Expected $expectedText `
                     -Detail "Get-NetFirewallProfile inaccessible : $($cache.Error)"
             }
-            $profiles = @($cache.Data)
-            if ($profiles.Count -eq 0) {
+            $firewallProfiles = @($cache.Data)
+            if ($firewallProfiles.Count -eq 0) {
                 return New-WlynOutcome -Status 'WARN' -Actual 'Aucun profil' -Expected $expectedText -Detail 'Aucun profil de pare-feu retourné.'
             }
             $parts = New-Object 'System.Collections.Generic.List[string]'
             $allBlock = $true
-            foreach ($profile in $profiles) {
-                $action = [string]$profile.DefaultInboundAction
+            foreach ($firewallProfile in $firewallProfiles) {
+                $action = [string]$firewallProfile.DefaultInboundAction
                 if ($action -ne 'Block') { $allBlock = $false }
-                [void]$parts.Add(('{0}={1}' -f $profile.Name, $action))
+                [void]$parts.Add(('{0}={1}' -f $firewallProfile.Name, $action))
             }
             $actualText = ($parts.ToArray() -join '; ')
             if ($allBlock) {
@@ -1402,6 +1463,81 @@ function Invoke-WlynPowerShellCollector {
 
 #region Moteur d'évaluation
 
+function Get-WlynControlVerification {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)]$Control)
+
+    if ($Control.PSObject.Properties['verification'] -and -not [string]::IsNullOrWhiteSpace([string]$Control.verification)) {
+        return [string]$Control.verification
+    }
+
+    switch (([string]$Control.method).ToLowerInvariant()) {
+        'registry' {
+            return "Get-ItemProperty -LiteralPath '$($Control.target.path)' -Name '$($Control.target.name)'"
+        }
+        'cim' {
+            return "Get-CimInstance -ClassName $($Control.target.class) -Filter `"$($Control.target.filter)`""
+        }
+        'secedit' {
+            return 'secedit /export /cfg <OutputDir>\WinLynis-secedit-*.inf /areas SECURITYPOLICY /quiet'
+        }
+        'auditpol' {
+            return 'auditpol /backup /file:<OutputDir>\WinLynis-auditpol-*.csv (colonnes Subcategory GUID + Setting Value)'
+        }
+        'powershell' {
+            return "Collecteur WinLynis : $($Control.target.collector)"
+        }
+        default {
+            return [string]$Control.method
+        }
+    }
+}
+
+function Read-WlynExclusionProfile {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "Profil d'exclusion introuvable : $Path"
+    }
+    try {
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
+        $profileData = $raw | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "Profil d'exclusion JSON invalide ($Path) : $($_.Exception.Message)"
+    }
+    if ($null -eq $profileData) {
+        throw "Profil d'exclusion JSON vide ($Path)."
+    }
+
+    $name = ''
+    if ($profileData.PSObject.Properties['name'] -and $null -ne $profileData.name) { $name = [string]$profileData.name }
+    $description = ''
+    if ($profileData.PSObject.Properties['description'] -and $null -ne $profileData.description) { $description = [string]$profileData.description }
+
+    $excludeIds = @()
+    if ($profileData.PSObject.Properties['exclude_ids'] -and $null -ne $profileData.exclude_ids) {
+        $excludeIds = @($profileData.exclude_ids | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_.Length -gt 0 })
+    }
+    $excludeCategories = @()
+    if ($profileData.PSObject.Properties['exclude_categories'] -and $null -ne $profileData.exclude_categories) {
+        $excludeCategories = @($profileData.exclude_categories | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_.Length -gt 0 })
+    }
+    $excludeSeverity = @()
+    if ($profileData.PSObject.Properties['exclude_severity'] -and $null -ne $profileData.exclude_severity) {
+        $excludeSeverity = @($profileData.exclude_severity | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_.Length -gt 0 })
+    }
+
+    return [pscustomobject]@{
+        name              = $name
+        description       = $description
+        exclude_ids       = @($excludeIds)
+        exclude_categories = @($excludeCategories)
+        exclude_severity  = @($excludeSeverity)
+    }
+}
+
 function Invoke-WlynControl {
     [CmdletBinding()]
     param(
@@ -1414,6 +1550,7 @@ function Invoke-WlynControl {
     $actual = ''
     $expectedText = ''
     $detail = ''
+    $verification = Get-WlynControlVerification -Control $Control
     $requiresAdmin = $false
     if ($Control.PSObject.Properties['requires_admin']) {
         $requiresAdmin = [bool]$Control.requires_admin
@@ -1425,13 +1562,13 @@ function Invoke-WlynControl {
             $status = 'NA'
             $actual = $OsInfo.Profile
             $expectedText = ($targets -join ', ')
-            $detail = "Contrôle non applicable à l’OS détecté ($($OsInfo.Profile))."
+            $detail = "Contrôle non applicable à l'OS détecté ($($OsInfo.Profile))."
         }
         elseif ($requiresAdmin -and -not $IsAdmin) {
             $status = 'WARN'
             $actual = 'Droits insuffisants'
             $expectedText = 'Exécution élevée (Administrateur)'
-            $detail = 'Contrôle nécessitant des droits administrateur : non évalué pour éviter un faux FAIL.'
+            $detail = "Contrôle nécessitant des droits administrateur : non évalué pour éviter un faux FAIL."
         }
         else {
             $method = ([string]$Control.method).ToLowerInvariant()
@@ -1453,8 +1590,11 @@ function Invoke-WlynControl {
     }
     catch {
         $status = 'ERROR'
-        $actual = ''
-        $detail = "Exception lors de l’évaluation : $($_.Exception.Message)"
+        $actual = '(non évalué)'
+        if ([string]::IsNullOrWhiteSpace($expectedText)) {
+            $expectedText = '(voir définition du contrôle)'
+        }
+        $detail = "Exception lors de l'évaluation : $($_.Exception.Message)"
     }
 
     $result = [ordered]@{
@@ -1469,6 +1609,7 @@ function Invoke-WlynControl {
         actual           = $actual
         expected         = $expectedText
         detail           = $detail
+        verification     = $verification
         remediation      = [string]$Control.remediation
         remediation_code = [string]$Control.remediation_code
         os_target        = @($Control.os_target)
@@ -1621,6 +1762,26 @@ function Read-WlynBaseline {
     if ($null -eq $baseline -or -not $baseline.PSObject.Properties['results']) {
         throw "Baseline JSON invalide ($Path) : propriété 'results' absente."
     }
+
+    $entries = @($baseline.results)
+    if ($entries.Count -eq 0) {
+        throw "Baseline JSON invalide ($Path) : aucun résultat dans 'results'."
+    }
+    $validStatuses = @('PASS', 'FAIL', 'WARN', 'NA', 'ERROR')
+    $seenIds = @{}
+    foreach ($entry in $entries) {
+        if ($null -eq $entry -or -not $entry.PSObject.Properties['id'] -or [string]::IsNullOrWhiteSpace([string]$entry.id)) {
+            throw "Baseline JSON invalide ($Path) : résultat sans propriété 'id'."
+        }
+        if (-not $entry.PSObject.Properties['status'] -or $validStatuses -notcontains [string]$entry.status) {
+            throw "Baseline JSON invalide ($Path) : statut absent ou inconnu pour '$([string]$entry.id)'."
+        }
+        $id = [string]$entry.id
+        if ($seenIds.ContainsKey($id)) {
+            throw "Baseline JSON invalide ($Path) : identifiant dupliqué '$id'."
+        }
+        $seenIds[$id] = $true
+    }
     return $baseline
 }
 
@@ -1629,7 +1790,8 @@ function Add-WlynDiff {
     param(
         [Parameter(Mandatory = $true)][AllowEmptyCollection()]$Results,
         [Parameter(Mandatory = $true)]$Baseline,
-        [Parameter(Mandatory = $true)][string]$BaselinePath
+        [Parameter(Mandatory = $true)][string]$BaselinePath,
+        [AllowNull()]$AfterScore
     )
 
     $baselineMap = @{}
@@ -1644,6 +1806,10 @@ function Add-WlynDiff {
         CHANGED   = 0
         UNCHANGED = 0
     }
+    $fixedIds = New-Object 'System.Collections.Generic.List[string]'
+    $regressedIds = New-Object 'System.Collections.Generic.List[string]'
+    $newIds = New-Object 'System.Collections.Generic.List[string]'
+    $changedIds = New-Object 'System.Collections.Generic.List[string]'
 
     foreach ($result in @($Results)) {
         $id = [string]$result.id
@@ -1670,6 +1836,13 @@ function Add-WlynDiff {
         Add-Member -InputObject $result -NotePropertyName 'baseline_status' -NotePropertyValue $baselineStatus -Force
         Add-Member -InputObject $result -NotePropertyName 'delta' -NotePropertyValue $delta -Force
         $diffCounts[$delta] = [int]$diffCounts[$delta] + 1
+
+        switch ($delta) {
+            'FIXED'     { [void]$fixedIds.Add($id) }
+            'REGRESSED' { [void]$regressedIds.Add($id) }
+            'NEW'       { [void]$newIds.Add($id) }
+            'CHANGED'   { [void]$changedIds.Add($id) }
+        }
     }
 
     $baselineDate = ''
@@ -1679,11 +1852,51 @@ function Add-WlynDiff {
     if ([string]::IsNullOrWhiteSpace($baselineDate) -and $Baseline.PSObject.Properties['scan'] -and $Baseline.scan.PSObject.Properties['started_at']) {
         $baselineDate = [string]$Baseline.scan.started_at
     }
+    $baselineVersion = ''
+    if ($Baseline.PSObject.Properties['version'] -and $null -ne $Baseline.version) {
+        $baselineVersion = [string]$Baseline.version
+    }
+
+    $beforeScore = $null
+    if ($Baseline.PSObject.Properties['score'] -and $null -ne $Baseline.score -and
+        $Baseline.score.PSObject.Properties['global_score'] -and $null -ne $Baseline.score.global_score) {
+        $beforeScore = [double]$Baseline.score.global_score
+    }
+    $afterScoreValue = $null
+    if ($null -ne $AfterScore) {
+        $afterScoreValue = [double]$AfterScore
+    }
+    $scoreDelta = $null
+    if ($null -ne $beforeScore -and $null -ne $afterScoreValue) {
+        $scoreDelta = [math]::Round(($afterScoreValue - $beforeScore), 1)
+    }
+
+    $baselineIds = @($baselineMap.Keys | Sort-Object)
+    $afterIds = @($Results | ForEach-Object { [string]$_.id } | Sort-Object -Unique)
+    $commonCount = 0
+    foreach ($id in $afterIds) {
+        if ($baselineMap.ContainsKey($id)) { $commonCount++ }
+    }
+    $sameScope = (($baselineIds -join '|') -eq ($afterIds -join '|'))
 
     return [pscustomobject]@{
         baseline_path         = $BaselinePath
+        baseline_version      = $baselineVersion
         baseline_completed_at = $baselineDate
         counts                = [pscustomobject]$diffCounts
+        fixed_ids             = @($fixedIds.ToArray())
+        regressed_ids         = @($regressedIds.ToArray())
+        new_ids               = @($newIds.ToArray())
+        changed_ids           = @($changedIds.ToArray())
+        score_before          = $beforeScore
+        score_after           = $afterScoreValue
+        score_delta           = $scoreDelta
+        scope                 = [pscustomobject]@{
+            before_count = $baselineIds.Count
+            after_count  = $afterIds.Count
+            common_count = $commonCount
+            same_scope   = $sameScope
+        }
     }
 }
 
@@ -1720,6 +1933,12 @@ function Show-WlynConsoleReport {
         if ($scan.filters.categories) { [void]$parts.Add(('Catégories: {0}' -f (@($scan.filters.categories) -join ', '))) }
         if ($scan.filters.severity) { [void]$parts.Add(('Sévérités: {0}' -f (@($scan.filters.severity) -join ', '))) }
         Write-Host ("Filtres actifs : {0}" -f ($parts.ToArray() -join ' | ')) -ForegroundColor DarkGray
+    }
+    if ($scan.exclusions -and $scan.exclusions.excluded_count -gt 0) {
+        $profileLabel = ''
+        if (-not [string]::IsNullOrWhiteSpace([string]$scan.exclusions.profile_name)) { $profileLabel = " - profil : $($scan.exclusions.profile_name)" }
+        Write-Host ("Exclusions : {0} contrôle(s) exclu(s){1} [{2}]" -f `
+            $scan.exclusions.excluded_count, $profileLabel, (@($scan.exclusions.excluded_ids) -join ', ')) -ForegroundColor DarkGray
     }
 
     Write-Host ''
@@ -1760,8 +1979,28 @@ function Show-WlynConsoleReport {
         $bc = $BaselineDiff.counts
         Write-Host ''
         Write-Host ("Comparaison baseline : {0}" -f $BaselineDiff.baseline_path) -ForegroundColor White
+        $scoreBefore = 'n/a'
+        if ($null -ne $BaselineDiff.score_before) { $scoreBefore = ('{0:0.0}' -f [double]$BaselineDiff.score_before) }
+        $scoreAfter = 'n/a'
+        if ($null -ne $BaselineDiff.score_after) { $scoreAfter = ('{0:0.0}' -f [double]$BaselineDiff.score_after) }
+        $deltaText = 'n/a'
+        if ($null -ne $BaselineDiff.score_delta) { $deltaText = ('{0:+0.0;-0.0;0.0}' -f [double]$BaselineDiff.score_delta) }
+        Write-Host ("Score : {0} -> {1} (delta {2})" -f $scoreBefore, $scoreAfter, $deltaText) -ForegroundColor Cyan
+        if ($BaselineDiff.scope -and -not $BaselineDiff.scope.same_scope) {
+            Write-Host ("[WARN] Périmètres différents : baseline {0} contrôle(s), courant {1} ({2} commun(s)) - comparaison du score à interpréter avec prudence." -f `
+                $BaselineDiff.scope.before_count, $BaselineDiff.scope.after_count, $BaselineDiff.scope.common_count) -ForegroundColor Yellow
+        }
         Write-Host ("FIXED={0} REGRESSED={1} NEW={2} CHANGED={3} UNCHANGED={4}" -f `
             $bc.FIXED, $bc.REGRESSED, $bc.NEW, $bc.CHANGED, $bc.UNCHANGED) -ForegroundColor Cyan
+        if (@($BaselineDiff.regressed_ids).Count -gt 0) {
+            Write-Host ("REGRESSED : {0}" -f (@($BaselineDiff.regressed_ids) -join ', ')) -ForegroundColor Red
+        }
+        if (@($BaselineDiff.fixed_ids).Count -gt 0) {
+            Write-Host ("FIXED     : {0}" -f (@($BaselineDiff.fixed_ids) -join ', ')) -ForegroundColor Green
+        }
+        if (@($BaselineDiff.new_ids).Count -gt 0) {
+            Write-Host ("NEW       : {0}" -f (@($BaselineDiff.new_ids) -join ', ')) -ForegroundColor Cyan
+        }
     }
 
     Write-Host ''
@@ -1786,6 +2025,7 @@ function Show-WlynConsoleReport {
             Write-Host ("[{0,-6}] {1} {2} - {3}" -f $failure.severity.ToUpperInvariant(), $failure.id, $failure.category, $failure.title) -ForegroundColor $color
             Write-Host ("         Observé : {0}" -f $failure.actual) -ForegroundColor DarkGray
             Write-Host ("         Attendu : {0}" -f $failure.expected) -ForegroundColor DarkGray
+            Write-Host ("         Vérif.  : {0}" -f $failure.verification) -ForegroundColor DarkGray
         }
         if ($failures.Count -gt $top.Count) {
             Write-Host ("... et {0} autre(s) FAIL dans le rapport." -f ($failures.Count - $top.Count)) -ForegroundColor DarkGray
@@ -1832,13 +2072,15 @@ function Build-WlynHtmlReport {
 function Invoke-WinLynis {
     <#
     .SYNOPSIS
-        Audit de posture de sécurité Windows (lecture seule) avec scoring et rapports.
+        Audit de posture de sécurité Windows (lecture seule) avec scoring, preuves et rapports.
     .DESCRIPTION
         Exécute les contrôles du catalogue WinLynis sur la machine locale, calcule un score
         pondéré 0-100 et produit un résumé console, un JSON horodaté, un HTML autonome
-        et un journal texte. Aucune modification du système n'est effectuée.
+        et un journal texte. Aucune modification du système n'est effectuée. Les seuls
+        fichiers créés sont les rapports demandés et les exports temporaires secedit/auditpol
+        dans -OutputDir (supprimés immédiatement après lecture).
     .PARAMETER OutputDir
-        Dossier de sortie des rapports. Défaut : .\reports
+        Dossier de sortie des rapports et des exports temporaires. Défaut : .\reports
     .PARAMETER Format
         All (défaut), Console, Json ou Html.
     .PARAMETER Category
@@ -1846,12 +2088,20 @@ function Invoke-WinLynis {
     .PARAMETER Severity
         Filtre sur une ou plusieurs sévérités (High, Medium, Low).
     .PARAMETER BaselinePath
-        Chemin vers un rapport JSON WinLynis précédent pour calculer le diff.
+        Chemin vers un rapport JSON WinLynis précédent pour calculer le diff (score avant/après,
+        FIXED, REGRESSED, NEW, CHANGED, UNCHANGED).
+    .PARAMETER ExcludePath
+        Profil JSON d'exclusions (alias -ProfilePath) : exclude_ids, exclude_categories,
+        exclude_severity, name, description.
+    .PARAMETER ExcludeId
+        Identifiants de contrôles à exclure du scan (ex: WLYN-NET-007).
     .EXAMPLE
         Import-Module .\WinLynis.psd1
         Invoke-WinLynis -OutputDir C:\Temp\WinLynis -Format All
     .EXAMPLE
         Invoke-WinLynis -Format Console -Category CRYPTO_BOOT,NETWORK_REMOTE
+    .EXAMPLE
+        Invoke-WinLynis -Format All -ExcludePath .\profiles\exclude.example.json
     .EXAMPLE
         Invoke-WinLynis -Format All -BaselinePath C:\Temp\WinLynis\WinLynis_HOST_20261220-100000.json
     #>
@@ -1864,7 +2114,10 @@ function Invoke-WinLynis {
         [string[]]$Category,
         [ValidateSet('High', 'Medium', 'Low')]
         [string[]]$Severity,
-        [string]$BaselinePath
+        [string]$BaselinePath,
+        [Alias('ProfilePath')]
+        [string]$ExcludePath,
+        [string[]]$ExcludeId
     )
 
     if ($env:OS -ne 'Windows_NT') {
@@ -1875,6 +2128,7 @@ function Invoke-WinLynis {
     $script:RunCache = @{}
     $script:LogBuffer = New-Object 'System.Collections.Generic.List[string]'
     $script:OsInfo = $null
+    $script:TempDirectory = $null
 
     $isAdmin = Test-WlynIsAdmin
     $osInfo = Get-WlynOsInfo
@@ -1887,6 +2141,9 @@ function Invoke-WinLynis {
     elseif (-not [System.IO.Path]::IsPathRooted($effectiveOutputDir)) {
         $effectiveOutputDir = Join-Path (Get-Location).Path $effectiveOutputDir
     }
+    if ((Test-Path -LiteralPath $effectiveOutputDir) -and -not (Test-Path -LiteralPath $effectiveOutputDir -PathType Container)) {
+        throw "-OutputDir pointe vers un fichier et non un dossier : $effectiveOutputDir"
+    }
 
     $resolvedBaseline = $null
     $baselineData = $null
@@ -1898,10 +2155,57 @@ function Invoke-WinLynis {
         $baselineData = Read-WlynBaseline -Path $resolvedBaseline
     }
 
+    $resolvedExcludePath = $null
+    $profileName = ''
+    $profileDescription = ''
+    $profileExcludeCategories = @()
+    $profileExcludeSeverity = @()
+    $requestedExcludeIdsList = New-Object 'System.Collections.Generic.List[string]'
+
+    if (-not [string]::IsNullOrWhiteSpace($ExcludePath)) {
+        $resolvedExcludePath = $ExcludePath
+        if (-not [System.IO.Path]::IsPathRooted($resolvedExcludePath)) {
+            $resolvedExcludePath = Join-Path (Get-Location).Path $resolvedExcludePath
+        }
+        $exclusionProfile = Read-WlynExclusionProfile -Path $resolvedExcludePath
+        $profileName = [string]$exclusionProfile.name
+        $profileDescription = [string]$exclusionProfile.description
+        foreach ($id in @($exclusionProfile.exclude_ids)) {
+            if (-not [string]::IsNullOrWhiteSpace([string]$id)) { [void]$requestedExcludeIdsList.Add(([string]$id).Trim()) }
+        }
+        $profileExcludeCategories = @($exclusionProfile.exclude_categories)
+        $profileExcludeSeverity = @($exclusionProfile.exclude_severity)
+    }
+    if ($ExcludeId -and $ExcludeId.Count -gt 0) {
+        foreach ($id in @($ExcludeId)) {
+            if (-not [string]::IsNullOrWhiteSpace([string]$id)) { [void]$requestedExcludeIdsList.Add(([string]$id).Trim()) }
+        }
+    }
+    $requestedExcludeIds = @($requestedExcludeIdsList.ToArray() | Select-Object -Unique)
+
+    $allControlIds = @($catalog.controls | ForEach-Object { [string]$_.id })
+    $unknownExcludeIds = @($requestedExcludeIds | Where-Object { $allControlIds -notcontains $_ })
+    if ($unknownExcludeIds.Count -gt 0) {
+        throw "Identifiant(s) de contrôle inconnu(s) dans les exclusions : $($unknownExcludeIds -join ', ')"
+    }
+    $knownCategories = @($catalog.categories | ForEach-Object { [string]$_.id })
+    $unknownExcludeCategories = @($profileExcludeCategories | Where-Object { $knownCategories -notcontains $_ })
+    if ($unknownExcludeCategories.Count -gt 0) {
+        throw "Catégorie(s) inconnue(s) dans le profil d'exclusion : $($unknownExcludeCategories -join ', ')"
+    }
+    $validSeverities = @('High', 'Medium', 'Low')
+    $unknownExcludeSeverities = @($profileExcludeSeverity | Where-Object { $validSeverities -notcontains $_ })
+    if ($unknownExcludeSeverities.Count -gt 0) {
+        throw "Sévérité(s) inconnue(s) dans le profil d'exclusion : $($unknownExcludeSeverities -join ', ')"
+    }
+
     Write-WlynLog -Level 'INFO' -Message ("Démarrage WinLynis {0} sur {1} ({2} build {3})" -f $script:ModuleVersion, $env:COMPUTERNAME, $osInfo.Profile, $osInfo.Build)
-    Write-WlynLog -Level 'INFO' -Message ("PowerShell {0} | Admin={1}" -f $PSVersionTable.PSVersion.ToString(), $isAdmin)
+    Write-WlynLog -Level 'INFO' -Message ("PowerShell {0} | Admin={1} | OutputDir={2}" -f $PSVersionTable.PSVersion.ToString(), $isAdmin, $effectiveOutputDir)
     if ($baselineData) {
         Write-WlynLog -Level 'INFO' -Message ("Baseline chargée : {0}" -f $resolvedBaseline)
+    }
+    if ($resolvedExcludePath) {
+        Write-WlynLog -Level 'INFO' -Message ("Profil d'exclusion chargé : {0} ({1})" -f $resolvedExcludePath, $profileName)
     }
 
     $selectedControls = @($catalog.controls)
@@ -1915,18 +2219,40 @@ function Invoke-WinLynis {
         throw 'Aucun contrôle ne correspond aux filtres demandés.'
     }
 
+    $excludedApplied = @($selectedControls | Where-Object {
+        ($requestedExcludeIds -contains [string]$_.id) -or
+        ($profileExcludeCategories -contains [string]$_.category) -or
+        ($profileExcludeSeverity -contains [string]$_.severity)
+    } | ForEach-Object { [string]$_.id } | Sort-Object -Unique)
+    $selectedControls = @($selectedControls | Where-Object { $excludedApplied -notcontains [string]$_.id })
+    if ($selectedControls.Count -eq 0) {
+        throw 'Tous les contrôles sélectionnés ont été exclus par le profil ou -ExcludeId.'
+    }
+
+    $writeJson = ($Format -eq 'All' -or $Format -eq 'Json')
+    $writeHtml = ($Format -eq 'All' -or $Format -eq 'Html')
+    $writeLog = ($Format -ne 'Console')
+    $needsWorkingDirectory = $isAdmin -and (@($selectedControls | Where-Object { $_.method -eq 'secedit' -or $_.method -eq 'auditpol' }).Count -gt 0)
+
+    if ($writeJson -or $writeHtml -or $writeLog -or $needsWorkingDirectory) {
+        if (-not (Test-Path -LiteralPath $effectiveOutputDir)) {
+            [void](New-Item -ItemType Directory -Path $effectiveOutputDir -Force -ErrorAction Stop)
+        }
+    }
+    $script:TempDirectory = $effectiveOutputDir
+
     $results = New-Object 'System.Collections.Generic.List[object]'
     foreach ($control in $selectedControls) {
         $result = Invoke-WlynControl -Control $control -OsInfo $osInfo -IsAdmin $isAdmin
         $results.Add($result)
-        Write-WlynLog -Level $result.status -Message ("{0} | {1} | {2} | observe={3} | attendu={4} | {5}" -f `
-            $result.id, $result.category, $result.title, $result.actual, $result.expected, $result.detail)
+        Write-WlynLog -Level $result.status -Message ("{0} | {1} | {2} | observe={3} | attendu={4} | {5} | verif={6}" -f `
+            $result.id, $result.category, $result.title, $result.actual, $result.expected, $result.detail, $result.verification)
     }
 
     $statistics = Get-WlynStatistics -Results $results.ToArray() -Catalog $catalog
     $diff = $null
     if ($baselineData) {
-        $diff = Add-WlynDiff -Results $results.ToArray() -Baseline $baselineData -BaselinePath $resolvedBaseline
+        $diff = Add-WlynDiff -Results $results.ToArray() -Baseline $baselineData -BaselinePath $resolvedBaseline -AfterScore $statistics.global_score
     }
 
     $completedAt = Get-Date
@@ -1940,23 +2266,32 @@ function Invoke-WinLynis {
     $payload = [ordered]@{
         tool           = 'WinLynis'
         version        = $script:ModuleVersion
-        schema_version = '1.0'
+        schema_version = '1.1'
         scan           = [ordered]@{
-            id               = [guid]::NewGuid().ToString()
-            started_at       = $startedAt.ToString('o')
-            completed_at     = $completedAt.ToString('o')
-            duration_seconds = $duration
-            hostname         = [string]$env:COMPUTERNAME
-            os_profile       = $osInfo.Profile
-            os_build         = $osInfo.Build
-            os_version       = $osInfo.Version
-            os_caption       = $osInfo.Caption
-            powershell       = $PSVersionTable.PSVersion.ToString()
-            is_admin         = $isAdmin
-            output_dir       = $effectiveOutputDir
-            filters          = [pscustomobject]@{
+            id                    = [guid]::NewGuid().ToString()
+            started_at            = $startedAt.ToString('o')
+            completed_at          = $completedAt.ToString('o')
+            duration_seconds      = $duration
+            hostname              = [string]$env:COMPUTERNAME
+            os_profile            = $osInfo.Profile
+            os_build              = $osInfo.Build
+            os_version            = $osInfo.Version
+            os_caption            = $osInfo.Caption
+            powershell            = $PSVersionTable.PSVersion.ToString()
+            is_admin              = $isAdmin
+            output_dir            = $effectiveOutputDir
+            catalog_control_count = $catalog.controls.Count
+            evaluated_count       = $results.Count
+            filters               = [pscustomobject]@{
                 categories = @($filterCategories)
                 severity   = @($filterSeverity)
+            }
+            exclusions            = [pscustomobject]@{
+                profile_name    = $profileName
+                profile_path    = $resolvedExcludePath
+                description     = $profileDescription
+                excluded_count  = $excludedApplied.Count
+                excluded_ids    = @($excludedApplied)
             }
         }
         score          = $statistics
@@ -1964,18 +2299,11 @@ function Invoke-WinLynis {
         results        = @($results.ToArray())
     }
 
-    $writeJson = ($Format -eq 'All' -or $Format -eq 'Json')
-    $writeHtml = ($Format -eq 'All' -or $Format -eq 'Html')
-    $writeLog = ($Format -ne 'Console')
-
     $jsonPath = $null
     $htmlPath = $null
     $logPath = $null
 
     if ($writeJson -or $writeHtml -or $writeLog) {
-        if (-not (Test-Path -LiteralPath $effectiveOutputDir)) {
-            [void](New-Item -ItemType Directory -Path $effectiveOutputDir -Force -ErrorAction Stop)
-        }
         $timestamp = $startedAt.ToString('yyyyMMdd-HHmmss')
         $safeHost = [regex]::Replace([string]$env:COMPUTERNAME, '[^A-Za-z0-9._-]', '_')
         if ([string]::IsNullOrWhiteSpace($safeHost)) { $safeHost = 'host' }

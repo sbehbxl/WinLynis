@@ -1,0 +1,7 @@
+{
+  "name": "exemple-serveur-stage",
+  "description": "Exemple : exclure les règles ASR non déployées sur une VM de validation (à adapter, ne pas utiliser tel quel en production).",
+  "exclude_ids": ["WLYN-DEF-005"],
+  "exclude_categories": [],
+  "exclude_severity": []
+}

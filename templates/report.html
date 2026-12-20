@@ -333,6 +333,21 @@
     font-size: 11px;
     overflow-wrap: anywhere;
   }
+  .baseline-score {
+    margin-top: 9px !important;
+    font-family: var(--mono) !important;
+    font-size: 13px !important;
+    font-weight: 700;
+    color: var(--ink) !important;
+  }
+  .baseline-score.delta-pos { color: var(--pass) !important; }
+  .baseline-score.delta-neg { color: var(--fail) !important; }
+  .baseline-warning {
+    margin-top: 6px !important;
+    color: var(--warn) !important;
+    font-family: var(--mono);
+    font-size: 11px !important;
+  }
   .diff-chips {
     display: flex;
     flex-wrap: wrap;
@@ -705,6 +720,8 @@
     <h2 id="baseline-title">Comparaison avec une baseline</h2>
     <p id="baseline-meta"></p>
     <p class="baseline-path" id="baseline-path"></p>
+    <p class="baseline-score" id="baseline-score"></p>
+    <p class="baseline-warning" id="baseline-warning" hidden></p>
     <div class="diff-chips" id="baseline-chips"></div>
   </section>
 
@@ -722,7 +739,7 @@
     <form id="filter-form">
       <div class="field field-search">
         <label for="filter-search">Recherche</label>
-        <input type="search" id="filter-search" placeholder="ID, titre, valeur observée, remédiation…" autocomplete="off">
+        <input type="search" id="filter-search" placeholder="ID, titre, valeur, vérification, remédiation…" autocomplete="off">
       </div>
       <div class="field">
         <label for="filter-status">Statut</label>
@@ -857,6 +874,10 @@
   addMeta("Durée", data.scan.duration_seconds + " s");
   addMeta("Droits", data.scan.is_admin ? "Administrateur" : "Standard (non élevé)");
   addMeta("PowerShell", data.scan.powershell);
+  if (data.scan.exclusions && data.scan.exclusions.excluded_count > 0) {
+    addMeta("Exclus", data.scan.exclusions.excluded_count +
+      (data.scan.exclusions.profile_name ? " (" + data.scan.exclusions.profile_name + ")" : ""));
+  }
 
   /* Score et règle graduée */
   var globalScore = data.score.global_score;
@@ -925,6 +946,35 @@
       (data.baseline.counts.FIXED || 0) + " correction(s), " +
       (data.baseline.counts.NEW || 0) + " nouveau(x).";
     byId("baseline-path").textContent = data.baseline.baseline_path || "";
+
+    var baselineScore = byId("baseline-score");
+    var hasBeforeScore = data.baseline.score_before !== null && data.baseline.score_before !== undefined;
+    var hasAfterScore = data.baseline.score_after !== null && data.baseline.score_after !== undefined;
+    if (hasBeforeScore || hasAfterScore) {
+      var deltaValue = data.baseline.score_delta;
+      var deltaText = "n/a";
+      var deltaClass = "";
+      if (deltaValue !== null && deltaValue !== undefined) {
+        var numericDelta = Number(deltaValue);
+        deltaText = (numericDelta > 0 ? "+" : (numericDelta < 0 ? "\u2212" : "")) + fmtScore(Math.abs(numericDelta));
+        if (numericDelta > 0) { deltaClass = " delta-pos"; }
+        else if (numericDelta < 0) { deltaClass = " delta-neg"; }
+      }
+      baselineScore.textContent = "Score : " + fmtScore(data.baseline.score_before) +
+        " \u2192 " + fmtScore(data.baseline.score_after) + "  (delta " + deltaText + ")";
+      baselineScore.className = "baseline-score" + deltaClass;
+    } else {
+      baselineScore.hidden = true;
+    }
+    if (data.baseline.scope && data.baseline.scope.same_scope === false) {
+      var baselineWarning = byId("baseline-warning");
+      baselineWarning.hidden = false;
+      baselineWarning.textContent = "Périmètres différents : baseline " +
+        data.baseline.scope.before_count + " contrôle(s), courant " +
+        data.baseline.scope.after_count + " (" + data.baseline.scope.common_count +
+        " commun(s)). La comparaison du score est à interpréter avec prudence.";
+    }
+
     var chipsHost = byId("baseline-chips");
     ["FIXED", "REGRESSED", "NEW", "CHANGED", "UNCHANGED"].forEach(function (key) {
       var chip = el("span", "diff-chip diff-" + key);
@@ -1074,6 +1124,9 @@
     if (result.detail) {
       grid.appendChild(detailBlock("Détail", result.detail, { wide: true }));
     }
+    if (result.verification) {
+      grid.appendChild(detailBlock("Vérification (source / commande)", result.verification, { box: true, wide: true }));
+    }
     grid.appendChild(detailBlock("Remédiation", result.remediation || "—", { blue: true, wide: true }));
     if (result.remediation_code) {
       grid.appendChild(detailBlock("Commande de remédiation (non exécutée par WinLynis)", result.remediation_code, { code: true, wide: true }));
@@ -1120,7 +1173,7 @@
       article: article,
       searchText: [
         result.id, result.title, result.category, result.severity,
-        result.actual, result.expected, result.detail, result.reference,
+        result.actual, result.expected, result.detail, result.verification, result.reference,
         result.remediation, result.remediation_code, result.status,
         result.delta || "", result.baseline_status || ""
       ].join(" ").toLowerCase()
